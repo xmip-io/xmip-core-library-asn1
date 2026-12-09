@@ -120,7 +120,8 @@ mod tests {
         let element = tlv(OCTET_STRING, &[7; 300]);
 
         let (read, rest) = Element::read(&element).expect(READ);
-        let failure = Element::read(&element[..100]).expect_err("a cut element should be refused");
+        let (cut, _) = element.split_at(100);
+        let failure = Element::read(cut).expect_err("a cut element should be refused");
 
         assert_eq!(
             (read.tag, read.content.len(), rest.len()),

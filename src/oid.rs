@@ -12,7 +12,7 @@ use crate::{Asn1Error, Result};
 /// The dotted text of `arcs`: `1.3.6.1.2.1.1.3.0`.
 #[must_use]
 pub fn dotted(arcs: &[u32]) -> String {
-    let mut text = String::with_capacity(arcs.len() * 4);
+    let mut text = String::with_capacity(arcs.len().saturating_mul(4));
     let mut digits = core::fmt::NumBuffer::<u32>::new();
     for (index, arc) in arcs.iter().enumerate() {
         if index > 0 {
@@ -46,7 +46,9 @@ pub fn read_dotted(text: &str) -> Option<Vec<u32>> {
 /// where no two 32-bit arcs overflow.
 fn folded(arcs: &[u32]) -> u64 {
     let first = u64::from(arcs.first().copied().unwrap_or(0));
-    first * 40 + u64::from(arcs.get(1).copied().unwrap_or(0))
+    let second = u64::from(arcs.get(1).copied().unwrap_or(0));
+    // Under 2^38: the saturating forms never reach their ceiling.
+    first.saturating_mul(40).saturating_add(second)
 }
 
 /// The contents that encode `arcs`. An identifier of fewer than two arcs is
@@ -57,7 +59,7 @@ fn folded(arcs: &[u32]) -> u64 {
 #[must_use]
 pub fn object_identifier(arcs: &[u32]) -> Vec<u8> {
     // At most five bytes a 32-bit arc, and ten the folded pair.
-    let mut out = Vec::with_capacity(5 * arcs.len().max(2));
+    let mut out = Vec::with_capacity(arcs.len().max(2).saturating_mul(5));
     base128(&mut out, folded(arcs));
     for arc in arcs.iter().skip(2) {
         base128(&mut out, u64::from(*arc));
@@ -65,21 +67,17 @@ pub fn object_identifier(arcs: &[u32]) -> Vec<u8> {
     out
 }
 
-fn base128(out: &mut Vec<u8>, mut arc: u64) {
-    let mut stack = [0u8; 10];
-    let mut count = 0;
-    loop {
-        let [low, ..] = arc.to_le_bytes();
-        stack[count] = low & 0x7f;
-        count += 1;
-        arc >>= 7;
-        if arc == 0 {
-            break;
-        }
-    }
-    for (index, septet) in stack[..count].iter().enumerate().rev() {
-        let more = if index == 0 { 0 } else { 0x80 };
-        out.push(septet | more);
+/// `arc` seven bits a byte from the top, the high bit set on every byte but
+/// the last; zero is one byte.
+fn base128(out: &mut Vec<u8>, arc: u64) {
+    let septets = u64::BITS
+        .saturating_sub(arc.leading_zeros())
+        .div_ceil(7)
+        .max(1);
+    for shift in (0..septets).rev().map(|septet| septet.saturating_mul(7)) {
+        let [low, ..] = (arc >> shift).to_le_bytes();
+        let more = if shift == 0 { 0 } else { 0x80 };
+        out.push((low & 0x7f) | more);
     }
 }
 
@@ -94,7 +92,7 @@ pub fn read_object_identifier(contents: &[u8]) -> Result<Vec<u32>> {
         return Err(Asn1Error::new("an empty OBJECT IDENTIFIER"));
     }
     // An arc for each byte at most, and the first byte two.
-    let mut arcs = Vec::with_capacity(contents.len() + 1);
+    let mut arcs = Vec::with_capacity(contents.len().saturating_add(1));
     let mut arc: u32 = 0;
     let mut starts = true;
     for byte in contents {
@@ -112,10 +110,9 @@ pub fn read_object_identifier(contents: &[u8]) -> Result<Vec<u32>> {
         arc = (arc << 7) | u32::from(byte & 0x7f);
         if byte & 0x80 == 0 {
             if arcs.is_empty() {
-                let (first, second) = if arc < 80 {
-                    (arc / 40, arc % 40)
-                } else {
-                    (2, arc - 80)
+                let (first, second) = match arc.checked_sub(80) {
+                    Some(second) => (2, second),
+                    None => (arc / 40, arc % 40),
                 };
                 arcs.push(first);
                 arcs.push(second);

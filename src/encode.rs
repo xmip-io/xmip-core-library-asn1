@@ -3,7 +3,7 @@
 /// One tag, length and contents.
 #[must_use]
 pub fn tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + contents.len());
+    let mut out = Vec::with_capacity(contents.len().saturating_add(6));
     write_tlv(&mut out, tag, contents);
     out
 }
@@ -17,13 +17,21 @@ pub fn write_tlv(out: &mut Vec<u8>, tag: u8, contents: &[u8]) {
 
 /// A length, short form under 128 and the fewest bytes of long form from
 /// there.
+///
+/// # Panics
+/// Never: a `usize` is at most eight bytes, a count a byte holds.
+#[expect(
+    clippy::expect_used,
+    reason = "a usize is at most eight bytes, so its count of digits fits a byte"
+)]
 fn write_length(out: &mut Vec<u8>, len: usize) {
     if let Ok(short @ ..0x80) = u8::try_from(len) {
         out.push(short);
         return;
     }
     let bytes = len.to_be_bytes();
-    let digits = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
+    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    let digits = bytes.get(zeros..).unwrap_or_default();
     let width = u8::try_from(digits.len()).expect("a usize should be at most eight bytes");
     out.push(0x80 | width);
     out.extend_from_slice(digits);
@@ -37,12 +45,13 @@ pub fn unsigned(value: u64) -> Vec<u8> {
     let first = bytes
         .iter()
         .position(|b| *b != 0)
-        .unwrap_or(bytes.len() - 1);
+        .unwrap_or_else(|| bytes.len().saturating_sub(1));
+    let digits = bytes.get(first..).unwrap_or_default();
     let mut out = Vec::with_capacity(9);
-    if bytes[first] & 0x80 != 0 {
+    if digits.first().is_some_and(|top| top & 0x80 != 0) {
         out.push(0);
     }
-    out.extend_from_slice(&bytes[first..]);
+    out.extend_from_slice(digits);
     out
 }
 
@@ -52,16 +61,16 @@ pub fn unsigned(value: u64) -> Vec<u8> {
 #[must_use]
 pub fn integer(value: i64) -> Vec<u8> {
     let bytes = value.to_be_bytes();
-    let mut first = 0;
-    while first + 1 < bytes.len() {
-        let sign_extends = (bytes[first] == 0x00 && bytes[first + 1] & 0x80 == 0)
-            || (bytes[first] == 0xff && bytes[first + 1] & 0x80 != 0);
-        if !sign_extends {
-            break;
-        }
-        first += 1;
-    }
-    bytes[first..].to_vec()
+    // Each leading byte that only repeats the sign the byte after it holds.
+    let first = bytes
+        .windows(2)
+        .take_while(|pair| match pair {
+            [0x00, next] => next & 0x80 == 0,
+            [0xff, next] => next & 0x80 != 0,
+            _ => false,
+        })
+        .count();
+    bytes.get(first..).unwrap_or_default().to_vec()
 }
 
 #[cfg(test)]
@@ -74,10 +83,13 @@ mod tests {
     #[test]
     fn a_length_is_short_below_128_and_the_fewest_long_bytes_from_there() {
         assert_eq!(tlv(OCTET_STRING, b"hi"), [0x04, 2, b'h', b'i']);
-        assert_eq!(&tlv(OCTET_STRING, &[7; 128])[..3], &[0x04, 0x81, 0x80]);
         assert_eq!(
-            &tlv(OCTET_STRING, &[7; 300])[..4],
-            &[0x04, 0x82, 0x01, 0x2c]
+            tlv(OCTET_STRING, &[7; 128]).get(..3),
+            Some([0x04, 0x81, 0x80].as_slice())
+        );
+        assert_eq!(
+            tlv(OCTET_STRING, &[7; 300]).get(..4),
+            Some([0x04, 0x82, 0x01, 0x2c].as_slice())
         );
         let mut appended = vec![0xff];
         write_tlv(&mut appended, NULL, &[]);

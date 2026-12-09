@@ -38,7 +38,7 @@ pub(crate) fn read_by(bytes: &[u8], rules: Rules) -> Result<(u8, &[u8], &[u8])> 
         ));
     }
     let (length, took) = length(after_tag, rules)?;
-    let rest = &after_tag[took..];
+    let rest = after_tag.get(took..).unwrap_or_default();
     let (contents, rest) = rest.split_at_checked(length).ok_or_else(|| {
         Asn1Error::new(format!(
             "an element ends inside its contents: it says {length} bytes and {} follow",
@@ -67,7 +67,7 @@ fn length(bytes: &[u8], rules: Rules) -> Result<(usize, usize)> {
     let digits = bytes
         .get(1..=width)
         .ok_or_else(|| Asn1Error::new("an element ends inside its length"))?;
-    if rules == Rules::Der && digits[0] == 0 {
+    if rules == Rules::Der && digits.first() == Some(&0) {
         return Err(Asn1Error::new(
             "an element's length starts with a zero byte, which DER writes shorter",
         ));
@@ -80,7 +80,7 @@ fn length(bytes: &[u8], rules: Rules) -> Result<(usize, usize)> {
             "an element's length {said} is in the long form, which DER writes in one byte"
         )));
     }
-    Ok((said, 1 + width))
+    Ok((said, width.saturating_add(1)))
 }
 
 /// The first element of `bytes`, which must carry `tag`: its contents and
@@ -138,6 +138,10 @@ pub fn find<'a>(elements: &[(u8, &'a [u8])], tag: u8) -> Result<&'a [u8]> {
 ///
 /// # Errors
 /// Empty, or wider than eight bytes.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+)]
 pub fn read_integer(contents: &[u8]) -> Result<i64> {
     if contents.len() > 8 {
         return Err(Asn1Error::new(format!(
@@ -156,6 +160,10 @@ pub fn read_integer(contents: &[u8]) -> Result<i64> {
 ///
 /// # Errors
 /// Empty, negative, or wider than sixty-four bits.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+)]
 pub fn read_unsigned(contents: &[u8]) -> Result<u64> {
     u64::try_from(twos_complement(contents)?).map_err(|_| {
         Asn1Error::new(
@@ -182,7 +190,8 @@ fn twos_complement(contents: &[u8]) -> Result<i128> {
             "an INTEGER padded with a byte its sign does not need, which DER writes shorter",
         ));
     }
-    let mut value: i128 = if contents[0] & 0x80 != 0 { -1 } else { 0 };
+    let negative = contents.first().is_some_and(|first| first & 0x80 != 0);
+    let mut value: i128 = if negative { -1 } else { 0 };
     for &byte in contents {
         value = (value << 8) | i128::from(byte);
     }
@@ -212,13 +221,13 @@ pub(crate) fn read_element_by(
     // The tag, the length's first byte and at most four more, on the stack.
     let mut header = [0u8; 6];
     stream.read_exact(&mut header[..2]).map_err(cut)?;
-    let mut took = 2;
+    let mut took = 2usize;
     if header[1] >= 0x80 {
-        let width = usize::from(header[1] & 0x7f).min(4);
-        stream.read_exact(&mut header[2..2 + width]).map_err(cut)?;
-        took += width;
+        took = took.saturating_add(usize::from(header[1] & 0x7f).min(4));
+        let more = header.get_mut(2..took).unwrap_or_default();
+        stream.read_exact(more).map_err(cut)?;
     }
-    let (said, _) = length(&header[1..took], rules)?;
+    let (said, _) = length(header.get(1..took).unwrap_or_default(), rules)?;
     let whole = took
         .checked_add(said)
         .filter(|_| said <= largest)
@@ -228,9 +237,10 @@ pub(crate) fn read_element_by(
             ))
         })?;
     let mut element = Vec::with_capacity(whole);
-    element.extend_from_slice(&header[..took]);
+    element.extend_from_slice(header.get(..took).unwrap_or_default());
     element.resize(whole, 0);
-    stream.read_exact(&mut element[took..]).map_err(cut)?;
+    let contents = element.get_mut(took..).unwrap_or_default();
+    stream.read_exact(contents).map_err(cut)?;
     Ok(element)
 }
 

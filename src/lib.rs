@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read here: every offset, length and index is checked
+// and refused when it does not fit, never wrapped or a panic.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! X.690 tag-length-value: what every ASN.1 protocol and token frames with.
 //!
