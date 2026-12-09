@@ -18,17 +18,15 @@ pub fn write_tlv(out: &mut Vec<u8>, tag: u8, contents: &[u8]) {
 /// A length, short form under 128 and the fewest bytes of long form from
 /// there.
 fn write_length(out: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        out.push(u8::try_from(len).unwrap_or(0x7f));
+    if let Ok(short @ ..0x80) = u8::try_from(len) {
+        out.push(short);
         return;
     }
     let bytes = len.to_be_bytes();
-    let first = bytes
-        .iter()
-        .position(|&b| b != 0)
-        .unwrap_or(bytes.len() - 1);
-    out.push(0x80 | u8::try_from(bytes.len() - first).unwrap_or(0));
-    out.extend_from_slice(&bytes[first..]);
+    let digits = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
+    let width = u8::try_from(digits.len()).expect("a usize should be at most eight bytes");
+    out.push(0x80 | width);
+    out.extend_from_slice(digits);
 }
 
 /// An unsigned `INTEGER`'s contents — a counter, a gauge — the fewest
@@ -71,6 +69,8 @@ mod tests {
     use super::*;
     use crate::{NULL, OCTET_STRING, read_integer, read_unsigned};
 
+    const READ: &str = "an INTEGER written should read back";
+
     #[test]
     fn a_length_is_short_below_128_and_the_fewest_long_bytes_from_there() {
         assert_eq!(tlv(OCTET_STRING, b"hi"), [0x04, 2, b'h', b'i']);
@@ -97,10 +97,10 @@ mod tests {
             (65_535, vec![0x00, 0xff, 0xff]),
         ] {
             assert_eq!(integer(value), bytes, "{value}");
-            assert_eq!(read_integer(&bytes).expect("read"), value, "{value}");
+            assert_eq!(read_integer(&bytes).expect(READ), value, "{value}");
         }
         for value in [i64::MAX, i64::MIN] {
-            assert_eq!(read_integer(&integer(value)).expect("read"), value);
+            assert_eq!(read_integer(&integer(value)).expect(READ), value);
         }
     }
 
@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(unsigned(200), [0x00, 200]);
         assert_eq!(unsigned(127), [0x7f]);
         for value in [0, 127, 128, u64::from(u32::MAX), u64::MAX] {
-            assert_eq!(read_unsigned(&unsigned(value)).expect("read"), value);
+            assert_eq!(read_unsigned(&unsigned(value)).expect(READ), value);
         }
     }
 }
