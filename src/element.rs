@@ -49,14 +49,21 @@ impl<'a> Element<'a> {
     /// # Errors
     /// As [`Element::read`], for any of them.
     pub fn children(&self) -> Result<Vec<Element<'a>>> {
-        let mut children = Vec::new();
+        self.walk().collect()
+    }
+
+    /// The elements inside this one, read one at a time where they lie; the
+    /// walk ends after the first that cannot be read.
+    fn walk(&self) -> impl Iterator<Item = Result<Element<'a>>> + use<'a> {
         let mut rest = self.content;
-        while !rest.is_empty() {
-            let (child, after) = Self::read(rest)?;
-            children.push(child);
-            rest = after;
-        }
-        Ok(children)
+        core::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let read = Self::read(rest);
+            rest = read.as_ref().map_or(&[], |(_, after)| *after);
+            Some(read.map(|(child, _)| child))
+        })
     }
 
     /// What `[number]`, explicitly tagged, wraps among this element's
@@ -66,10 +73,15 @@ impl<'a> Element<'a> {
     /// As [`Element::read`], or the wrapper holds more than the one element
     /// an explicit tag wraps (X.690 8.14.3).
     pub fn field(&self, number: u8) -> Result<Option<Element<'a>>> {
-        self.children()?
-            .into_iter()
-            .find(|child| child.tag == context(number, true))
-            .map(|wrapper| {
+        let tag = context(number, true);
+        // Every child is read, as `children` reads them, and the first
+        // tagged `[number]` kept: no list of them is made to search.
+        let found = self.walk().try_fold(None, |found, child| {
+            let child = child?;
+            Ok::<_, Asn1Error>(found.or_else(|| (child.tag == tag).then_some(child)))
+        })?;
+        found
+            .map(|wrapper: Element<'a>| {
                 let (inner, rest) = Self::read(wrapper.content)?;
                 if rest.is_empty() {
                     Ok(inner)
@@ -101,12 +113,15 @@ mod tests {
     use super::*;
     use crate::{OCTET_STRING, SEQUENCE, tlv};
 
+    const READ: &str = "a DER element should read";
+
     #[test]
     fn a_long_form_length_is_read_and_a_truncated_element_is_refused() {
         let element = tlv(OCTET_STRING, &[7; 300]);
 
-        let (read, rest) = Element::read(&element).expect("read");
-        let failure = Element::read(&element[..100]).expect_err("truncated");
+        let (read, rest) = Element::read(&element).expect(READ);
+        let (cut, _) = element.split_at(100);
+        let failure = Element::read(cut).expect_err("a cut element should be refused");
 
         assert_eq!(
             (read.tag, read.content.len(), rest.len()),
@@ -127,25 +142,30 @@ mod tests {
         ]
         .concat();
         let sequence = tlv(SEQUENCE, &fields);
-        let (element, _) = Element::read(&sequence).expect("read");
+        let (element, _) = Element::read(&sequence).expect(READ);
 
         assert_eq!(
-            element.field(0).expect("read").and_then(|e| e.integer()),
+            element.field(0).expect(READ).and_then(|e| e.integer()),
             Some(5)
         );
         assert_eq!(
-            element.field(1).expect("read").map(|e| e.content),
+            element.field(1).expect(READ).map(|e| e.content),
             Some(&b"HTTP"[..])
         );
-        assert_eq!(element.field(3).expect("read"), None);
+        assert_eq!(element.field(3).expect(READ), None);
+        let broken = tlv(SEQUENCE, &[fields.as_slice(), &[0x04, 0x05]].concat());
+        let (broken, _) = Element::read(&broken).expect(READ);
+        assert!(broken.field(0).is_err(), "every child is read, as before");
     }
 
     #[test]
     fn a_tagged_field_with_bytes_after_its_element_is_refused() {
         let smuggled = [tlv(INTEGER, &[5]), tlv(OCTET_STRING, b"x")].concat();
         let sequence = tlv(SEQUENCE, &tlv(context(0, true), &smuggled));
-        let (element, _) = Element::read(&sequence).expect("read");
-        let failure = element.field(0).expect_err("trailing");
+        let (element, _) = Element::read(&sequence).expect(READ);
+        let failure = element
+            .field(0)
+            .expect_err("bytes after the wrapped element should be refused");
         assert!(
             failure.message.contains("3 bytes after"),
             "{}",
@@ -155,8 +175,8 @@ mod tests {
 
     #[test]
     fn an_unexpected_tag_names_what_was_expected() {
-        let failure =
-            Element::expect(&tlv(OCTET_STRING, &[]), SEQUENCE, "a Ticket").expect_err("mistagged");
+        let failure = Element::expect(&tlv(OCTET_STRING, &[]), SEQUENCE, "a Ticket")
+            .expect_err("an OCTET STRING should be refused where a SEQUENCE is expected");
         assert!(
             failure.message.contains("expected a Ticket"),
             "{}",

@@ -38,7 +38,7 @@ pub(crate) fn read_by(bytes: &[u8], rules: Rules) -> Result<(u8, &[u8], &[u8])> 
         ));
     }
     let (length, took) = length(after_tag, rules)?;
-    let rest = &after_tag[took..];
+    let rest = after_tag.get(took..).unwrap_or_default();
     let (contents, rest) = rest.split_at_checked(length).ok_or_else(|| {
         Asn1Error::new(format!(
             "an element ends inside its contents: it says {length} bytes and {} follow",
@@ -67,7 +67,7 @@ fn length(bytes: &[u8], rules: Rules) -> Result<(usize, usize)> {
     let digits = bytes
         .get(1..=width)
         .ok_or_else(|| Asn1Error::new("an element ends inside its length"))?;
-    if rules == Rules::Der && digits[0] == 0 {
+    if rules == Rules::Der && digits.first() == Some(&0) {
         return Err(Asn1Error::new(
             "an element's length starts with a zero byte, which DER writes shorter",
         ));
@@ -80,7 +80,7 @@ fn length(bytes: &[u8], rules: Rules) -> Result<(usize, usize)> {
             "an element's length {said} is in the long form, which DER writes in one byte"
         )));
     }
-    Ok((said, 1 + width))
+    Ok((said, width.saturating_add(1)))
 }
 
 /// The first element of `bytes`, which must carry `tag`: its contents and
@@ -138,6 +138,10 @@ pub fn find<'a>(elements: &[(u8, &'a [u8])], tag: u8) -> Result<&'a [u8]> {
 ///
 /// # Errors
 /// Empty, or wider than eight bytes.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+)]
 pub fn read_integer(contents: &[u8]) -> Result<i64> {
     if contents.len() > 8 {
         return Err(Asn1Error::new(format!(
@@ -156,6 +160,10 @@ pub fn read_integer(contents: &[u8]) -> Result<i64> {
 ///
 /// # Errors
 /// Empty, negative, or wider than sixty-four bits.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+)]
 pub fn read_unsigned(contents: &[u8]) -> Result<u64> {
     u64::try_from(twos_complement(contents)?).map_err(|_| {
         Asn1Error::new(
@@ -182,7 +190,8 @@ fn twos_complement(contents: &[u8]) -> Result<i128> {
             "an INTEGER padded with a byte its sign does not need, which DER writes shorter",
         ));
     }
-    let mut value: i128 = if contents[0] & 0x80 != 0 { -1 } else { 0 };
+    let negative = contents.first().is_some_and(|first| first & 0x80 != 0);
+    let mut value: i128 = if negative { -1 } else { 0 };
     for &byte in contents {
         value = (value << 8) | i128::from(byte);
     }
@@ -209,23 +218,29 @@ pub(crate) fn read_element_by(
     let cut = |failure: std::io::Error| {
         Asn1Error::new(format!("an element was cut short on the stream: {failure}"))
     };
-    let mut element = vec![0u8; 2];
-    stream.read_exact(&mut element).map_err(cut)?;
-    if element[1] >= 0x80 {
-        let width = usize::from(element[1] & 0x7f);
-        let mut more = vec![0u8; width.min(4)];
-        stream.read_exact(&mut more).map_err(cut)?;
-        element.extend_from_slice(&more);
+    // The tag, the length's first byte and at most four more, on the stack.
+    let mut header = [0u8; 6];
+    stream.read_exact(&mut header[..2]).map_err(cut)?;
+    let mut took = 2usize;
+    if header[1] >= 0x80 {
+        took = took.saturating_add(usize::from(header[1] & 0x7f).min(4));
+        let more = header.get_mut(2..took).unwrap_or_default();
+        stream.read_exact(more).map_err(cut)?;
     }
-    let (said, _) = length(&element[1..], rules)?;
-    if said > largest {
-        return Err(Asn1Error::new(format!(
-            "an element says {said} bytes, more than the {largest} this reads"
-        )));
-    }
-    let header = element.len();
-    element.resize(header + said, 0);
-    stream.read_exact(&mut element[header..]).map_err(cut)?;
+    let (said, _) = length(header.get(1..took).unwrap_or_default(), rules)?;
+    let whole = took
+        .checked_add(said)
+        .filter(|_| said <= largest)
+        .ok_or_else(|| {
+            Asn1Error::new(format!(
+                "an element says {said} bytes, more than the {largest} this reads"
+            ))
+        })?;
+    let mut element = Vec::with_capacity(whole);
+    element.extend_from_slice(header.get(..took).unwrap_or_default());
+    element.resize(whole, 0);
+    let contents = element.get_mut(took..).unwrap_or_default();
+    stream.read_exact(contents).map_err(cut)?;
     Ok(element)
 }
 
@@ -237,20 +252,29 @@ mod tests {
     #[test]
     fn elements_are_read_in_order_and_found_by_tag() {
         let long = tlv(OCTET_STRING, &[7; 300]);
-        let (tag, contents, rest) = read(&long).expect("read");
+        let (tag, contents, rest) = read(&long).expect(READ);
         assert_eq!((tag, contents.len(), rest.len()), (OCTET_STRING, 300, 0));
 
         let two = [tlv(OCTET_STRING, b"hi"), tlv(NULL, &[])].concat();
-        let all = read_all(&two).expect("all");
+        let all = read_all(&two).expect(READ);
         assert_eq!(all, vec![(OCTET_STRING, &b"hi"[..]), (NULL, &[][..])]);
-        assert_eq!(find(&all, NULL).expect("null"), &[]);
+        assert_eq!(find(&all, NULL).expect("the NULL should be found"), &[]);
         assert!(find(&all, INTEGER).is_err());
-        assert_eq!(expect(&two, OCTET_STRING).expect("hi").0, b"hi");
+        assert_eq!(expect(&two, OCTET_STRING).expect(READ).0, b"hi");
+    }
+
+    const READ: &str = "a DER element should read";
+
+    /// Why `bytes` are refused; a panic where they are read.
+    fn refused(bytes: &[u8]) -> String {
+        let Err(refused) = read(bytes) else {
+            panic!("{bytes:02x?} should be refused");
+        };
+        refused.message
     }
 
     #[test]
     fn what_is_not_this_subset_of_x690_is_refused_saying_why() {
-        let refused = |bytes: &[u8]| read(bytes).expect_err("refused").message;
         assert!(refused(&[]).contains("there is none"));
         assert!(refused(&[0x04]).contains("before its length"));
         assert!(refused(&[0x1f, 0x01, 0x00]).contains("high-tag-number"));
@@ -259,7 +283,8 @@ mod tests {
         assert!(refused(&[0x04, 0x82, 0x01]).contains("inside its length"));
         assert!(refused(&[0x04, 0x05, 1, 2]).contains("says 5 bytes and 2 follow"));
 
-        let mistagged = expect(&[0x04, 0x00], INTEGER).expect_err("mistagged");
+        let mistagged = expect(&[0x04, 0x00], INTEGER)
+            .expect_err("an OCTET STRING should be refused where an INTEGER is expected");
         assert!(mistagged.message.contains("0x02"), "{}", mistagged.message);
         assert!(read_integer(&[]).is_err());
         assert!(read_integer(&[0; 9]).is_err(), "nine bytes signed");
@@ -271,7 +296,6 @@ mod tests {
 
     #[test]
     fn a_length_or_integer_that_der_writes_shorter_is_refused() {
-        let refused = |bytes: &[u8]| read(bytes).expect_err("refused").message;
         assert!(refused(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5]).contains("long form"));
         assert!(refused(&[0x04, 0x82, 0x00, 0x05, 1, 2, 3, 4, 5]).contains("zero byte"));
         let mut stream: &[u8] = &[0x04, 0x84, 0, 0, 0, 1, 7];
@@ -281,24 +305,28 @@ mod tests {
             "128 is long form"
         );
         for padded in [&[0x00, 0x05][..], &[0xff, 0xff], &[0x00, 0x00, 0x80]] {
-            let message = read_integer(padded).expect_err("padded").message;
+            let message = read_integer(padded)
+                .expect_err("a padded INTEGER should be refused")
+                .message;
             assert!(message.contains("does not need"), "{message}");
             assert!(read_unsigned(padded).is_err());
         }
-        assert_eq!(read_integer(&[0xff, 0x7f]).expect("minimal"), -129);
-        assert_eq!(read_integer(&[0x00]).expect("zero"), 0);
+        assert_eq!(read_integer(&[0xff, 0x7f]).expect(INTEGER_READS), -129);
+        assert_eq!(read_integer(&[0x00]).expect(INTEGER_READS), 0);
     }
+
+    const INTEGER_READS: &str = "a minimal INTEGER in range should read";
 
     #[test]
     fn an_integer_reads_signed_or_unsigned_from_one_reading_of_its_contents() {
-        assert_eq!(read_integer(&[0xff, 0x7f]).expect("signed"), -129);
+        assert_eq!(read_integer(&[0xff, 0x7f]).expect(INTEGER_READS), -129);
         assert_eq!(
-            read_integer(&[0x80, 0, 0, 0, 0, 0, 0, 0]).expect("min"),
+            read_integer(&[0x80, 0, 0, 0, 0, 0, 0, 0]).expect(INTEGER_READS),
             i64::MIN
         );
-        assert_eq!(read_unsigned(&[0x00, 0x80]).expect("unsigned"), 128);
+        assert_eq!(read_unsigned(&[0x00, 0x80]).expect(INTEGER_READS), 128);
         let max = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-        assert_eq!(read_unsigned(&max).expect("max"), u64::MAX);
+        assert_eq!(read_unsigned(&max).expect(INTEGER_READS), u64::MAX);
         assert!(read_unsigned(&[0x80]).is_err(), "negative");
         assert!(read_unsigned(&[1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err(), "2^64");
         assert!(read_unsigned(&[]).is_err());
@@ -310,16 +338,20 @@ mod tests {
         wire.extend_from_slice(&tlv(OCTET_STRING, b"next"));
         let mut stream = wire.as_slice();
 
-        let first = read_element(&mut stream, 1024).expect("read");
+        let first = read_element(&mut stream, 1024).expect(READ);
         assert_eq!(first, tlv(SEQUENCE, &[9u8; 200]));
+        let second = read_element(&mut stream, 1024).expect(READ);
+        assert_eq!(second, tlv(OCTET_STRING, b"next"));
         assert_eq!(
-            read_element(&mut stream, 1024).expect("read"),
-            tlv(OCTET_STRING, b"next")
+            second.capacity(),
+            second.len(),
+            "read into the room it takes"
         );
         assert!(read_element(&mut stream, 1024).is_err());
 
         let mut huge: &[u8] = &[0x30, 0x84, 0x7f, 0xff, 0xff, 0xff];
-        let failure = read_element(&mut huge, 1024).expect_err("refused");
+        let failure =
+            read_element(&mut huge, 1024).expect_err("an element over the bound should be refused");
         assert!(
             failure.message.contains("more than the 1024"),
             "{}",

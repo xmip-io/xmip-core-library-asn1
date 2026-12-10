@@ -56,21 +56,19 @@ mod tests {
     fn an_0x84_length_is_ber_and_not_der() {
         // How Active Directory frames an LDAPMessage: four length bytes.
         let written = [SEQUENCE, 0x84, 0, 0, 0, 3, OCTET_STRING, 1, b'x'];
-        let (tag, contents, rest) = read(&written).expect("BER takes it");
+        let takes = "BER should take a padded length";
+        let (tag, contents, rest) = read(&written).expect(takes);
         assert_eq!((tag, contents, rest), (SEQUENCE, &written[6..], &[][..]));
         assert_eq!(
-            read_all(contents).expect("inside"),
+            read_all(contents).expect(takes),
             [(OCTET_STRING, &b"x"[..])]
         );
-        assert_eq!(expect(&written, SEQUENCE).expect("tagged").0, &written[6..]);
-        let refused = crate::read(&written).expect_err("DER refuses it");
+        assert_eq!(expect(&written, SEQUENCE).expect(takes).0, &written[6..]);
+        let refused = crate::read(&written).expect_err("DER should refuse a padded length");
         assert!(refused.message.contains("zero byte"), "{}", refused.message);
 
         let mut stream = &written[..];
-        assert_eq!(
-            read_element(&mut stream, 16).expect("off a stream"),
-            written
-        );
+        assert_eq!(read_element(&mut stream, 16).expect(takes), written);
         assert!(crate::read_element(&mut &written[..], 16).is_err());
     }
 
@@ -91,7 +89,9 @@ mod tests {
             "over the caller's bound"
         );
         assert_eq!(
-            read(&[OCTET_STRING, 0x81, 1, b'y']).expect("long form").1,
+            read(&[OCTET_STRING, 0x81, 1, b'y'])
+                .expect("BER should take a long form under 128")
+                .1,
             b"y"
         );
     }
